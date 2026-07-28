@@ -40,6 +40,12 @@ max_concurrent_fetches = 5
 # committed offset before giving up. Bounds the per-fetch wait so an idle
 # partition or slow broker can't stall the collection cycle.
 fetch_timeout = "5s"
+# Skip the per-message fetch for partitions whose committed offset is below the
+# low watermark (retention deleted the committed message). Such a fetch blocks
+# for the full fetch_timeout on an idle/drained partition, which can stall the
+# collection cycle on large clusters. The partition still reports offset lag, a
+# time lag of 0, and data_loss_detected. Default false.
+skip_data_loss_partitions = false
 
 # Rate-mode settings (ignored when mode = "message"):
 # rate_history_samples = 5       # watermark observations per partition

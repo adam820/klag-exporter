@@ -174,10 +174,17 @@ impl TimestampSampler {
         snapshot: &OffsetsSnapshot,
         now_ms: i64,
         max_concurrent_fetches: usize,
+        skip_data_loss_partitions: bool,
     ) -> HashMap<(String, TopicPartition), TimestampData> {
         match self {
             Self::Message(s) => {
-                compute_time_lags_message(s, snapshot, max_concurrent_fetches).await
+                compute_time_lags_message(
+                    s,
+                    snapshot,
+                    max_concurrent_fetches,
+                    skip_data_loss_partitions,
+                )
+                .await
             }
             Self::Rate(s) => compute_time_lags_rate(s, snapshot, now_ms),
         }
@@ -238,13 +245,23 @@ async fn compute_time_lags_message(
     sampler: &MessageSampler,
     snapshot: &OffsetsSnapshot,
     max_concurrent_fetches: usize,
+    skip_data_loss_partitions: bool,
 ) -> HashMap<(String, TopicPartition), TimestampData> {
     let mut requests: Vec<(String, TopicPartition, i64)> = Vec::new();
     for group in &snapshot.groups {
         for (tp, committed_offset) in &group.offsets {
-            let high = snapshot
+            let (low, high) = snapshot
                 .get_watermark(tp)
-                .map_or(*committed_offset, |(_, h)| h);
+                .unwrap_or((*committed_offset, *committed_offset));
+            // The committed message was deleted by retention when the committed
+            // offset is below the low watermark; a fetch there seeks out of range
+            // and, on an idle/drained partition, blocks for the full fetch timeout
+            // waiting for a message that never arrives. Skip it when asked. The
+            // lag calculator still reports the partition — offset lag, a time lag
+            // of 0, and data_loss_detected.
+            if skip_data_loss_partitions && *committed_offset < low {
+                continue;
+            }
             if high - *committed_offset > 0 {
                 requests.push((group.group_id.clone(), tp.clone(), *committed_offset));
             }
@@ -361,7 +378,7 @@ mod tests {
         };
         let _ = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(sampler.compute_time_lags(&snap1, 0, 1));
+            .block_on(sampler.compute_time_lags(&snap1, 0, 1, false));
 
         std::thread::sleep(Duration::from_millis(100));
 
@@ -386,7 +403,7 @@ mod tests {
         let now_ms = 1_000_000_000i64;
         let out = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(sampler.compute_time_lags(&snap2, now_ms, 1));
+            .block_on(sampler.compute_time_lags(&snap2, now_ms, 1, false));
 
         let ts = out
             .get(&("g".to_string(), tp_key))

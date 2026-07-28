@@ -255,6 +255,12 @@ rate_min_msgs_per_sec = 0.01       # below this rate → time lag reported as mi
 cache_ttl = "60s"
 max_concurrent_fetches = 10
 fetch_timeout = "5s"
+# Skip the per-message fetch for partitions whose committed offset is below the
+# low watermark (retention deleted the committed message). That fetch would
+# otherwise block for the full fetch_timeout on an idle/drained partition and can
+# stall the collection cycle on large clusters. The partition still reports offset
+# lag, a time lag of 0, and data_loss_detected. Default false.
+skip_data_loss_partitions = false
 
 [exporter.otel]
 enabled = false
