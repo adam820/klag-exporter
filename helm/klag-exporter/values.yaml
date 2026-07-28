@@ -140,6 +140,12 @@ config:
     # cache_ttl: "60s"
     # max_concurrent_fetches: 10
     # fetch_timeout: "5s"
+    # Skip the fetch for partitions whose committed offset is below the low
+    # watermark (retention deleted the committed message); the fetch would
+    # otherwise block for the full fetch_timeout on an idle/drained partition.
+    # The partition still reports offset lag, a time lag of 0, and
+    # data_loss_detected. Default false.
+    # skip_data_loss_partitions: true
     # Rate-mode settings (ignored when mode = "message"):
     # rate_history_samples: 5
     # rate_history_max_age: "10m"
