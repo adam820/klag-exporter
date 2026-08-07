@@ -1,6 +1,6 @@
 use crate::collector::lag_calculator::LagCalculator;
 use crate::collector::offset_collector::OffsetCollector;
-use crate::collector::timestamp_sampler::TimestampSampler;
+use crate::collector::timestamp_sampler::{SamplingOutcome, TimestampSampler};
 use crate::config::{ClusterConfig, ExporterConfig, Granularity};
 use crate::error::Result;
 use crate::kafka::client::KafkaClient;
@@ -299,7 +299,7 @@ impl ClusterManager {
         // phase whose cost depends on how the fetch path is shaped, so it
         // has to be attributable on its own.
         let sampling_start = Instant::now();
-        let timestamps = if let Some(ref sampler) = self.timestamp_sampler {
+        let sampling = if let Some(ref sampler) = self.timestamp_sampler {
             sampler
                 .compute_time_lags(
                     &snapshot,
@@ -310,8 +310,9 @@ impl ClusterManager {
                 )
                 .await
         } else {
-            HashMap::new()
+            SamplingOutcome::none()
         };
+        let timestamps = sampling.timestamps;
         let timestamp_sampling_ms = sampling_start.elapsed().as_millis() as u64;
 
         let poll_time_ms = start.elapsed().as_millis() as u64;
@@ -327,6 +328,8 @@ impl ClusterManager {
         // Assembled here rather than inside `calculate` because the sampling
         // phase is measured outside it, and because widening that signature
         // any further is not worth it for reporting-only data.
+        lag_metrics.timestamp_fetches = sampling.fetches;
+        lag_metrics.timestamp_batches = sampling.batches;
         lag_metrics.phase_timings = snapshot
             .timings
             .as_pairs()

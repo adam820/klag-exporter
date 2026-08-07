@@ -77,6 +77,8 @@ mod tests {
             poll_time_ms: 100,
             compaction_detected_count: 0,
             data_loss_partition_count: 0,
+            timestamp_fetches: 0,
+            timestamp_batches: 0,
             phase_timings: Vec::new(),
         };
 

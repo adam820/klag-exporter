@@ -15,6 +15,10 @@ pub struct LagMetrics {
     pub compaction_detected_count: u64,
     /// Number of partitions where data loss occurred (committed offset < low watermark)
     pub data_loss_partition_count: u64,
+    /// Partition reads issued by the timestamp sampler this cycle.
+    pub timestamp_fetches: u64,
+    /// Consumer assignments issued by the timestamp sampler this cycle.
+    pub timestamp_batches: u64,
     /// Wall-clock cost of each cycle phase, as `(phase label, milliseconds)`.
     /// Populated by the caller after `calculate` returns, because the
     /// timestamp-sampling phase is measured outside this function.
@@ -268,6 +272,8 @@ impl LagCalculator {
             poll_time_ms,
             compaction_detected_count,
             data_loss_partition_count,
+            timestamp_fetches: 0,
+            timestamp_batches: 0,
             phase_timings: Vec::new(),
         }
     }

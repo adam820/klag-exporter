@@ -20,6 +20,8 @@ pub const METRIC_LAST_UPDATE_TIMESTAMP: &str = "kafka_lag_exporter_last_update_t
 pub const METRIC_COMPACTION_DETECTED: &str = "kafka_lag_exporter_compaction_detected_total";
 pub const METRIC_DATA_LOSS_PARTITIONS: &str = "kafka_lag_exporter_data_loss_partitions_total";
 pub const METRIC_PHASE_DURATION_SECONDS: &str = "kafka_lag_exporter_phase_duration_seconds";
+pub const METRIC_TIMESTAMP_FETCHES: &str = "kafka_lag_exporter_timestamp_fetches";
+pub const METRIC_TIMESTAMP_BATCHES: &str = "kafka_lag_exporter_timestamp_batches";
 
 // Data loss metrics (per partition)
 pub const METRIC_MESSAGES_LOST: &str = "kafka_consumergroup_group_messages_lost";
@@ -60,6 +62,10 @@ pub const HELP_DATA_LOSS_PARTITIONS: &str =
     "Number of partitions where data loss occurred (committed offset < low watermark)";
 pub const HELP_PHASE_DURATION_SECONDS: &str =
     "Wall-clock duration of one collection-cycle phase in seconds, labelled by phase";
+pub const HELP_TIMESTAMP_FETCHES: &str =
+    "Partition reads issued by the timestamp sampler in the last collection cycle";
+pub const HELP_TIMESTAMP_BATCHES: &str =
+    "Consumer assignments issued by the timestamp sampler in the last collection cycle";
 pub const HELP_MESSAGES_LOST: &str =
     "Number of messages deleted by retention before consumer processed them";
 pub const HELP_RETENTION_MARGIN: &str =

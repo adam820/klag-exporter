@@ -151,6 +151,30 @@ impl MessageSampler {
     }
 }
 
+/// What one sampling pass did, alongside the timestamps it produced.
+///
+/// The counts describe the work issued rather than the result, so a change to
+/// how reads are grouped is visible as a change in round trips and not only as
+/// a change in wall time.
+pub struct SamplingOutcome {
+    pub timestamps: HashMap<(String, TopicPartition), TimestampData>,
+    /// Partition reads issued. Cache hits are not counted: no read happened.
+    pub fetches: u64,
+    /// Consumer assignments issued. Equal to `fetches` when batching is off.
+    pub batches: u64,
+}
+
+impl SamplingOutcome {
+    /// An empty result: nothing to sample, so no work was issued.
+    pub fn none() -> Self {
+        Self {
+            timestamps: HashMap::new(),
+            fetches: 0,
+            batches: 0,
+        }
+    }
+}
+
 /// Unified sampler handle. Cheap to `clone()` (Arc bump inside).
 #[derive(Clone)]
 pub enum TimestampSampler {
@@ -212,7 +236,7 @@ impl TimestampSampler {
         max_concurrent_fetches: usize,
         skip_data_loss_partitions: bool,
         partitions_per_batch: usize,
-    ) -> HashMap<(String, TopicPartition), TimestampData> {
+    ) -> SamplingOutcome {
         match self {
             Self::Message(s) => {
                 compute_time_lags_message(
@@ -224,7 +248,11 @@ impl TimestampSampler {
                 )
                 .await
             }
-            Self::Rate(s) => compute_time_lags_rate(s, snapshot, now_ms),
+            Self::Rate(s) => SamplingOutcome {
+                timestamps: compute_time_lags_rate(s, snapshot, now_ms),
+                fetches: 0,
+                batches: 0,
+            },
         }
     }
 }
@@ -382,7 +410,7 @@ async fn compute_time_lags_batched(
     requests: Vec<(String, TopicPartition, i64)>,
     max_concurrent_batches: usize,
     partitions_per_batch: usize,
-) -> HashMap<(String, TopicPartition), TimestampData> {
+) -> SamplingOutcome {
     let mut out: HashMap<(String, TopicPartition), TimestampData> = HashMap::new();
 
     // Serve what the cache already answers, so only genuine misses are batched
@@ -421,8 +449,12 @@ async fn compute_time_lags_batched(
         })
         .collect();
 
+    let fetches = batches.iter().map(Vec::len).sum::<usize>() as u64;
+    let batch_count = batches.len() as u64;
+
     debug!(
-        batch_count = batches.len(),
+        batch_count = batch_count,
+        fetch_count = fetches,
         partitions_per_batch = partitions_per_batch,
         max_concurrent = max_concurrent_batches,
         "Fetching batched message timestamps (message mode)"
@@ -479,7 +511,11 @@ async fn compute_time_lags_batched(
             }
         }
     }
-    out
+    SamplingOutcome {
+        timestamps: out,
+        fetches,
+        batches: batch_count,
+    }
 }
 
 async fn compute_time_lags_message(
@@ -488,10 +524,10 @@ async fn compute_time_lags_message(
     max_concurrent_fetches: usize,
     skip_data_loss_partitions: bool,
     partitions_per_batch: usize,
-) -> HashMap<(String, TopicPartition), TimestampData> {
+) -> SamplingOutcome {
     let requests = build_fetch_requests(snapshot, skip_data_loss_partitions);
     if requests.is_empty() {
-        return HashMap::new();
+        return SamplingOutcome::none();
     }
 
     if partitions_per_batch > 1 {
@@ -528,6 +564,7 @@ async fn compute_time_lags_message(
         }));
     }
 
+    let fetches = handles.len() as u64;
     let results = join_all(handles).await;
     let mut out = HashMap::new();
     for result in results {
@@ -555,7 +592,12 @@ async fn compute_time_lags_message(
             }
         }
     }
-    out
+    SamplingOutcome {
+        timestamps: out,
+        fetches,
+        // Every read is its own assignment on this path.
+        batches: fetches,
+    }
 }
 
 impl std::fmt::Debug for TimestampSampler {
@@ -779,7 +821,8 @@ mod tests {
         };
         let _ = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(sampler.compute_time_lags(&snap1, 0, 1, false, 1));
+            .block_on(sampler.compute_time_lags(&snap1, 0, 1, false, 1))
+            .timestamps;
 
         std::thread::sleep(Duration::from_millis(100));
 
@@ -805,7 +848,8 @@ mod tests {
         let now_ms = 1_000_000_000i64;
         let out = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(sampler.compute_time_lags(&snap2, now_ms, 1, false, 1));
+            .block_on(sampler.compute_time_lags(&snap2, now_ms, 1, false, 1))
+            .timestamps;
 
         let ts = out
             .get(&("g".to_string(), tp_key))
