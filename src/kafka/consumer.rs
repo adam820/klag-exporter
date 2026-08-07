@@ -6,10 +6,26 @@ use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::KafkaError;
 use rdkafka::message::Message;
 use rdkafka::Offset;
+use rdkafka::TopicPartitionList;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, instrument, warn};
+
+/// Returns a borrowed consumer to the pool on drop, including on panic.
+struct PoolGuard<'a> {
+    consumer: Option<BaseConsumer>,
+    pool: &'a TimestampConsumer,
+}
+
+impl Drop for PoolGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(consumer) = self.consumer.take() {
+            self.pool.release(consumer);
+        }
+    }
+}
 
 /// Result of fetching a timestamp from Kafka
 #[derive(Debug, Clone)]
@@ -131,22 +147,7 @@ impl TimestampConsumer {
         tp: &TopicPartition,
         offset: i64,
     ) -> Result<Option<TimestampFetchResult>> {
-        use rdkafka::TopicPartitionList;
-
         let consumer = self.acquire()?;
-
-        // RAII guard ensures consumer is returned to pool even on panic
-        struct PoolGuard<'a> {
-            consumer: Option<BaseConsumer>,
-            pool: &'a TimestampConsumer,
-        }
-        impl Drop for PoolGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(consumer) = self.consumer.take() {
-                    self.pool.release(consumer);
-                }
-            }
-        }
 
         let guard = PoolGuard {
             consumer: Some(consumer),
@@ -237,18 +238,97 @@ impl TimestampConsumer {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    /// Read the message at each requested offset using a single consumer.
+    ///
+    /// All partitions are assigned at once so librdkafka can coalesce them into
+    /// roughly one fetch request per broker, rather than one round trip per
+    /// partition. Every request must name a distinct `TopicPartition`: an
+    /// assignment holds one offset per partition, so two reads of the same
+    /// partition have to go in separate batches.
+    ///
+    /// Returns one entry per request, in the order given. A partition that
+    /// yields no message within `fetch_timeout` reports `None`, the same
+    /// outcome a single-partition fetch gives on timeout. Failing to acquire a
+    /// consumer or to assign fails the whole batch, since neither is
+    /// attributable to one partition.
     pub fn fetch_timestamps_batch(
         &self,
         requests: &[(TopicPartition, i64)],
-    ) -> Vec<(TopicPartition, Result<Option<TimestampFetchResult>>)> {
-        requests
+    ) -> Result<Vec<(TopicPartition, Option<TimestampFetchResult>)>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let consumer = self.acquire()?;
+        let guard = PoolGuard {
+            consumer: Some(consumer),
+            pool: self,
+        };
+        let consumer = guard.consumer.as_ref().unwrap();
+
+        let mut tpl = TopicPartitionList::new();
+        for (tp, offset) in requests {
+            tpl.add_partition_offset(&tp.topic, tp.partition, Offset::Offset(*offset))
+                .map_err(KlagError::Kafka)?;
+        }
+        consumer.assign(&tpl).map_err(KlagError::Kafka)?;
+
+        let mut found: HashMap<TopicPartition, i64> = HashMap::new();
+        // Partition indices seen at end-of-log. rust-rdkafka drops the topic
+        // when it builds KafkaError::PartitionEOF, so this can only be matched
+        // by index; across a multi-topic batch two partitions can share one.
+        // It is therefore an early-exit hint only — the deadline below is what
+        // actually bounds the batch, and a mismatch costs an early `Ok(None)`,
+        // which is the same answer a timeout would have given.
+        let mut eof_partitions: HashSet<i32> = HashSet::new();
+        let deadline = Instant::now() + self.fetch_timeout;
+
+        while found.len() < requests.len() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match consumer.poll(remaining) {
+                None => break,
+                Some(Ok(msg)) => {
+                    let tp = TopicPartition::new(msg.topic(), msg.partition());
+                    if let Some(ts) = msg.timestamp().to_millis() {
+                        found.entry(tp).or_insert(ts);
+                    } else {
+                        // A message with no timestamp is as unusable as none at
+                        // all; record it so the batch does not wait on it.
+                        found.entry(tp).or_insert(i64::MIN);
+                    }
+                }
+                Some(Err(KafkaError::PartitionEOF(p))) => {
+                    eof_partitions.insert(p);
+                    if requests.iter().all(|(tp, _)| {
+                        found.contains_key(tp) || eof_partitions.contains(&tp.partition)
+                    }) {
+                        break;
+                    }
+                }
+                Some(Err(e)) => {
+                    warn!(
+                        cluster = %self.cluster_name,
+                        error = %e,
+                        "Batched timestamp fetch failed"
+                    );
+                    break;
+                }
+            }
+        }
+
+        Ok(requests
             .iter()
-            .map(|(tp, offset)| {
-                let result = self.fetch_timestamp(tp, *offset);
+            .map(|(tp, _)| {
+                let result = match found.get(tp) {
+                    Some(&ts) if ts != i64::MIN => Some(TimestampFetchResult { timestamp_ms: ts }),
+                    _ => None,
+                };
                 (tp.clone(), result)
             })
-            .collect()
+            .collect())
     }
 }
 

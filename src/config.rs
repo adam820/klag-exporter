@@ -96,6 +96,20 @@ pub struct TimestampSamplingConfig {
     /// `data_loss_detected`. Off by default. Ignored in `rate` mode.
     #[serde(default = "default_skip_data_loss_partitions")]
     pub skip_data_loss_partitions: bool,
+    /// `message` mode: how many distinct partitions to read per consumer
+    /// assignment. At 1 each partition is fetched on its own, which is the
+    /// behaviour before batching existed. Above 1, partitions are assigned
+    /// together so librdkafka coalesces them into roughly one fetch request
+    /// per broker.
+    ///
+    /// Raising this reduces round trips but widens the blast radius of a
+    /// partition that never yields a message: the whole batch waits for it,
+    /// bounded by `fetch_timeout`. Note also that a batch occupies one pooled
+    /// consumer, so `max_concurrent_fetches` now bounds concurrent batches and
+    /// should generally be *lowered* when batching is enabled, not raised.
+    /// Ignored in `rate` mode.
+    #[serde(default = "default_partitions_per_batch")]
+    pub partitions_per_batch: usize,
     /// `rate` mode: maximum number of (time, `high_watermark`) samples
     /// retained per partition. Larger = smoother rate estimate, more
     /// memory. Default 5.
@@ -272,6 +286,10 @@ const fn default_max_concurrent_fetches() -> usize {
     5
 }
 
+const fn default_partitions_per_batch() -> usize {
+    1
+}
+
 const fn default_fetch_timeout() -> Duration {
     Duration::from_secs(5)
 }
@@ -377,6 +395,7 @@ impl Default for TimestampSamplingConfig {
             max_concurrent_fetches: default_max_concurrent_fetches(),
             fetch_timeout: default_fetch_timeout(),
             skip_data_loss_partitions: default_skip_data_loss_partitions(),
+            partitions_per_batch: default_partitions_per_batch(),
             rate_history_samples: default_rate_history_samples(),
             rate_history_max_age: default_rate_history_max_age(),
             rate_min_msgs_per_sec: default_rate_min_msgs_per_sec(),

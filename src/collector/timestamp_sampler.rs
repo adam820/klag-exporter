@@ -26,7 +26,7 @@ use crate::kafka::client::TopicPartition;
 use crate::kafka::TimestampConsumer;
 use dashmap::DashMap;
 use futures::future::join_all;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -96,6 +96,42 @@ impl MessageSampler {
             );
         }
         Ok(fetch_result.map(|r| r.timestamp_ms))
+    }
+
+    /// Cached timestamp for this group's read, if still valid.
+    ///
+    /// Split out of `get_timestamp` so the batched path applies the same
+    /// cache policy without going through the single-partition fetch.
+    fn cached_timestamp(&self, group_id: &str, tp: &TopicPartition, offset: i64) -> Option<i64> {
+        let key = (group_id.to_string(), tp.clone());
+        self.inner.cache.get(&key).and_then(|cached| {
+            (cached.cached_at.elapsed() < self.inner.cache_ttl && cached.offset == offset)
+                .then_some(cached.timestamp_ms)
+        })
+    }
+
+    fn store_timestamp(&self, group_id: &str, tp: &TopicPartition, offset: i64, timestamp_ms: i64) {
+        self.inner.cache.insert(
+            (group_id.to_string(), tp.clone()),
+            CachedTimestamp {
+                timestamp_ms,
+                offset,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    fn fetch_batch(
+        &self,
+        requests: &[(TopicPartition, i64)],
+    ) -> Result<Vec<(TopicPartition, Option<i64>)>> {
+        Ok(self
+            .inner
+            .consumer
+            .fetch_timestamps_batch(requests)?
+            .into_iter()
+            .map(|(tp, r)| (tp, r.map(|t| t.timestamp_ms)))
+            .collect())
     }
 
     fn recycle_pool(&self) -> Result<()> {
@@ -175,6 +211,7 @@ impl TimestampSampler {
         now_ms: i64,
         max_concurrent_fetches: usize,
         skip_data_loss_partitions: bool,
+        partitions_per_batch: usize,
     ) -> HashMap<(String, TopicPartition), TimestampData> {
         match self {
             Self::Message(s) => {
@@ -183,6 +220,7 @@ impl TimestampSampler {
                     snapshot,
                     max_concurrent_fetches,
                     skip_data_loss_partitions,
+                    partitions_per_batch,
                 )
                 .await
             }
@@ -241,12 +279,27 @@ fn compute_time_lags_rate(
     out
 }
 
-async fn compute_time_lags_message(
-    sampler: &MessageSampler,
+/// One physical read: the message at `offset` on `tp`.
+///
+/// The timestamp stored at an offset is a property of the log, not of any
+/// consumer group, so a single read answers every group committed there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FetchRequest {
+    tp: TopicPartition,
+    offset: i64,
+    /// Groups awaiting this read. Never empty.
+    groups: Vec<String>,
+}
+
+/// Select the partitions worth fetching a message timestamp for this cycle.
+///
+/// Only lagging partitions need a fetch. When `skip_data_loss_partitions` is
+/// set, partitions whose committed offset has already fallen below the low
+/// watermark are left out as well. Performs no I/O.
+fn build_fetch_requests(
     snapshot: &OffsetsSnapshot,
-    max_concurrent_fetches: usize,
     skip_data_loss_partitions: bool,
-) -> HashMap<(String, TopicPartition), TimestampData> {
+) -> Vec<(String, TopicPartition, i64)> {
     let mut requests: Vec<(String, TopicPartition, i64)> = Vec::new();
     for group in &snapshot.groups {
         for (tp, committed_offset) in &group.offsets {
@@ -267,8 +320,188 @@ async fn compute_time_lags_message(
             }
         }
     }
+    requests
+}
+
+/// Collapse requests that name the same partition and offset into one read.
+///
+/// Ordered by topic, partition and offset so batching is deterministic.
+/// Performs no I/O.
+fn dedup_fetch_requests(requests: Vec<(String, TopicPartition, i64)>) -> Vec<FetchRequest> {
+    let mut by_read: BTreeMap<(Arc<str>, i32, i64), Vec<String>> = BTreeMap::new();
+    for (group_id, tp, offset) in requests {
+        by_read
+            .entry((tp.topic, tp.partition, offset))
+            .or_default()
+            .push(group_id);
+    }
+    by_read
+        .into_iter()
+        .map(|((topic, partition, offset), groups)| FetchRequest {
+            tp: TopicPartition::new(topic, partition),
+            offset,
+            groups,
+        })
+        .collect()
+}
+
+/// Split reads into rounds, each holding at most one read per partition.
+///
+/// An assignment carries a single offset per partition, so two groups sitting
+/// at different offsets on the same partition cannot be read together. The
+/// number of rounds is therefore the largest number of distinct offsets wanted
+/// on any one partition — two in the environments measured so far, but nothing
+/// here assumes that. Performs no I/O.
+fn split_into_generations(requests: Vec<FetchRequest>) -> Vec<Vec<FetchRequest>> {
+    let mut generations: Vec<Vec<FetchRequest>> = Vec::new();
+    let mut claimed: Vec<HashSet<TopicPartition>> = Vec::new();
+
+    for request in requests {
+        let slot = claimed
+            .iter()
+            .position(|seen| !seen.contains(&request.tp))
+            .unwrap_or_else(|| {
+                generations.push(Vec::new());
+                claimed.push(HashSet::new());
+                generations.len() - 1
+            });
+        claimed[slot].insert(request.tp.clone());
+        generations[slot].push(request);
+    }
+    generations
+}
+
+/// Read timestamps a batch of partitions at a time.
+///
+/// Reads are collapsed by partition and offset, then split into rounds that
+/// hold at most one read per partition, then chunked. Each chunk is one
+/// assignment, so librdkafka coalesces it into roughly one fetch request per
+/// broker instead of one round trip per partition.
+async fn compute_time_lags_batched(
+    sampler: &MessageSampler,
+    requests: Vec<(String, TopicPartition, i64)>,
+    max_concurrent_batches: usize,
+    partitions_per_batch: usize,
+) -> HashMap<(String, TopicPartition), TimestampData> {
+    let mut out: HashMap<(String, TopicPartition), TimestampData> = HashMap::new();
+
+    // Serve what the cache already answers, so only genuine misses are batched
+    // and the batched path applies the same cache policy as the single path.
+    let mut misses: Vec<FetchRequest> = Vec::new();
+    for request in dedup_fetch_requests(requests) {
+        let mut unresolved = Vec::new();
+        for group_id in request.groups {
+            match sampler.cached_timestamp(&group_id, &request.tp, request.offset) {
+                Some(ts) => {
+                    out.insert(
+                        (group_id, request.tp.clone()),
+                        TimestampData { timestamp_ms: ts },
+                    );
+                }
+                None => unresolved.push(group_id),
+            }
+        }
+        if !unresolved.is_empty() {
+            misses.push(FetchRequest {
+                tp: request.tp,
+                offset: request.offset,
+                groups: unresolved,
+            });
+        }
+    }
+
+    let generations = split_into_generations(misses);
+    let batches: Vec<Vec<FetchRequest>> = generations
+        .into_iter()
+        .flat_map(|generation| {
+            generation
+                .chunks(partitions_per_batch)
+                .map(<[FetchRequest]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    debug!(
+        batch_count = batches.len(),
+        partitions_per_batch = partitions_per_batch,
+        max_concurrent = max_concurrent_batches,
+        "Fetching batched message timestamps (message mode)"
+    );
+
+    let semaphore = Arc::new(Semaphore::new(max_concurrent_batches.max(1)));
+    let mut handles = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let permit = Arc::clone(&semaphore);
+        let sampler = sampler.clone();
+        handles.push(tokio::spawn(async move {
+            let permit_guard: OwnedSemaphorePermit =
+                permit.acquire_owned().await.expect("semaphore closed");
+            tokio::task::spawn_blocking(move || {
+                let _p = permit_guard;
+                let reads: Vec<(TopicPartition, i64)> =
+                    batch.iter().map(|r| (r.tp.clone(), r.offset)).collect();
+                (batch, sampler.fetch_batch(&reads))
+            })
+            .await
+        }));
+    }
+
+    for joined in join_all(handles).await {
+        let (batch, result) = match joined {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                warn!(error = %e, "Batched timestamp task panicked");
+                continue;
+            }
+            Err(e) => {
+                warn!(error = %e, "Batched timestamp task panicked");
+                continue;
+            }
+        };
+        let fetched = match result {
+            Ok(fetched) => fetched,
+            Err(e) => {
+                warn!(error = %e, "Batched timestamp fetch failed");
+                continue;
+            }
+        };
+        let found: HashMap<TopicPartition, Option<i64>> = fetched.into_iter().collect();
+        for request in batch {
+            let Some(Some(ts)) = found.get(&request.tp) else {
+                continue;
+            };
+            for group_id in request.groups {
+                sampler.store_timestamp(&group_id, &request.tp, request.offset, *ts);
+                out.insert(
+                    (group_id, request.tp.clone()),
+                    TimestampData { timestamp_ms: *ts },
+                );
+            }
+        }
+    }
+    out
+}
+
+async fn compute_time_lags_message(
+    sampler: &MessageSampler,
+    snapshot: &OffsetsSnapshot,
+    max_concurrent_fetches: usize,
+    skip_data_loss_partitions: bool,
+    partitions_per_batch: usize,
+) -> HashMap<(String, TopicPartition), TimestampData> {
+    let requests = build_fetch_requests(snapshot, skip_data_loss_partitions);
     if requests.is_empty() {
         return HashMap::new();
+    }
+
+    if partitions_per_batch > 1 {
+        return compute_time_lags_batched(
+            sampler,
+            requests,
+            max_concurrent_fetches,
+            partitions_per_batch,
+        )
+        .await;
     }
 
     debug!(
@@ -344,6 +577,173 @@ impl std::fmt::Debug for TimestampSampler {
 mod tests {
     use super::*;
 
+    /// Build the `(group, tp, offset)` triples that `build_fetch_requests`
+    /// produces, without needing a snapshot.
+    fn read(
+        group: &str,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> (String, TopicPartition, i64) {
+        (
+            group.to_string(),
+            TopicPartition::new(topic, partition),
+            offset,
+        )
+    }
+
+    #[test]
+    fn dedup_collapses_groups_sharing_one_offset() {
+        let deduped = dedup_fetch_requests(vec![read("g1", "t", 0, 100), read("g2", "t", 0, 100)]);
+
+        assert_eq!(deduped.len(), 1, "one offset on one partition is one read");
+        assert_eq!(deduped[0].offset, 100);
+        let mut groups = deduped[0].groups.clone();
+        groups.sort();
+        assert_eq!(
+            groups,
+            vec!["g1".to_string(), "g2".to_string()],
+            "both groups must be attributed to the single read"
+        );
+    }
+
+    #[test]
+    fn dedup_keeps_distinct_offsets_on_one_partition_separate() {
+        let deduped = dedup_fetch_requests(vec![read("g1", "t", 0, 100), read("g2", "t", 0, 500)]);
+
+        assert_eq!(
+            deduped.len(),
+            2,
+            "different offsets are different messages and cannot share a read"
+        );
+        assert_eq!(deduped[0].offset, 100);
+        assert_eq!(deduped[1].offset, 500);
+    }
+
+    #[test]
+    fn dedup_keeps_same_offset_on_different_partitions_separate() {
+        let deduped = dedup_fetch_requests(vec![
+            read("g1", "t", 0, 100),
+            read("g1", "t", 1, 100),
+            read("g1", "other", 0, 100),
+        ]);
+
+        assert_eq!(
+            deduped.len(),
+            3,
+            "offset only identifies a read within one partition"
+        );
+    }
+
+    /// The invariant the whole batching design rests on: an assignment holds
+    /// one offset per partition, so a partition must never appear twice in a
+    /// generation.
+    fn assert_no_duplicate_partitions(generations: &[Vec<FetchRequest>]) {
+        for (i, generation) in generations.iter().enumerate() {
+            let mut seen = HashSet::new();
+            for request in generation {
+                assert!(
+                    seen.insert(request.tp.clone()),
+                    "generation {i} assigns {}/{} twice",
+                    request.tp.topic,
+                    request.tp.partition
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_offsets_on_one_partition_split_into_two_generations() {
+        let generations = split_into_generations(dedup_fetch_requests(vec![
+            read("g1", "t", 0, 100),
+            read("g2", "t", 0, 500),
+        ]));
+
+        assert_eq!(generations.len(), 2);
+        assert_no_duplicate_partitions(&generations);
+    }
+
+    #[test]
+    fn generation_count_follows_the_busiest_partition() {
+        // Three groups at three offsets on one partition, and an unrelated
+        // partition that should ride along in the first generation.
+        let generations = split_into_generations(dedup_fetch_requests(vec![
+            read("g1", "t", 0, 100),
+            read("g2", "t", 0, 200),
+            read("g3", "t", 0, 300),
+            read("g1", "t", 1, 100),
+        ]));
+
+        assert_eq!(
+            generations.len(),
+            3,
+            "three distinct offsets on one partition need three rounds"
+        );
+        assert_no_duplicate_partitions(&generations);
+        let total: usize = generations.iter().map(Vec::len).sum();
+        assert_eq!(total, 4, "no read may be dropped while splitting");
+    }
+
+    #[test]
+    fn distinct_partitions_all_fit_one_generation() {
+        let reads: Vec<_> = (0..50).map(|p| read("g1", "t", p, 10)).collect();
+        let generations = split_into_generations(dedup_fetch_requests(reads));
+
+        assert_eq!(
+            generations.len(),
+            1,
+            "no partition repeats, so one round suffices"
+        );
+        assert_eq!(generations[0].len(), 50);
+        assert_no_duplicate_partitions(&generations);
+    }
+
+    #[test]
+    fn batching_preserves_every_read() {
+        // Whatever the batch size, the set of (partition, offset, group) reads
+        // must survive dedup, splitting and chunking unchanged.
+        let reads = vec![
+            read("g1", "t", 0, 100),
+            read("g2", "t", 0, 100),
+            read("g2", "t", 0, 900),
+            read("g1", "t", 1, 100),
+            read("g3", "other", 7, 42),
+        ];
+        let expected: HashSet<(String, String, i32, i64)> = reads
+            .iter()
+            .map(|(g, tp, o)| (g.clone(), tp.topic.to_string(), tp.partition, *o))
+            .collect();
+
+        for batch_size in [1usize, 2, 3, 100] {
+            let mut seen: HashSet<(String, String, i32, i64)> = HashSet::new();
+            for generation in split_into_generations(dedup_fetch_requests(reads.clone())) {
+                for chunk in generation.chunks(batch_size) {
+                    assert!(
+                        chunk.len() <= batch_size,
+                        "chunk exceeded partitions_per_batch"
+                    );
+                    for request in chunk {
+                        for group in &request.groups {
+                            assert!(
+                                seen.insert((
+                                    group.clone(),
+                                    request.tp.topic.to_string(),
+                                    request.tp.partition,
+                                    request.offset
+                                )),
+                                "read emitted twice at batch size {batch_size}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                seen, expected,
+                "read set changed at batch size {batch_size}"
+            );
+        }
+    }
+
     #[test]
     fn cached_timestamp_ttl_expiry_check() {
         let cached = CachedTimestamp {
@@ -379,7 +779,7 @@ mod tests {
         };
         let _ = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(sampler.compute_time_lags(&snap1, 0, 1, false));
+            .block_on(sampler.compute_time_lags(&snap1, 0, 1, false, 1));
 
         std::thread::sleep(Duration::from_millis(100));
 
@@ -405,7 +805,7 @@ mod tests {
         let now_ms = 1_000_000_000i64;
         let out = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(sampler.compute_time_lags(&snap2, now_ms, 1, false));
+            .block_on(sampler.compute_time_lags(&snap2, now_ms, 1, false, 1));
 
         let ts = out
             .get(&("g".to_string(), tp_key))
