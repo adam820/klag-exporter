@@ -5,15 +5,17 @@ use crate::metrics::definitions::{
     HELP_GROUP_MAX_LAG, HELP_GROUP_MAX_LAG_SECONDS, HELP_GROUP_OFFSET, HELP_GROUP_STATE,
     HELP_GROUP_SUM_LAG, HELP_GROUP_TOPIC_SUM_LAG, HELP_LAG_RETENTION_RATIO,
     HELP_LAST_UPDATE_TIMESTAMP, HELP_MESSAGES_LOST, HELP_PARTITION_EARLIEST_OFFSET,
-    HELP_PARTITION_LATEST_OFFSET, HELP_POLL_TIME_MS, HELP_RETENTION_MARGIN,
-    HELP_SCRAPE_DURATION_SECONDS, HELP_UP, LABEL_CLIENT_ID, LABEL_CLUSTER_NAME,
-    LABEL_COMPACTION_DETECTED, LABEL_CONSUMER_ID, LABEL_DATA_LOSS_DETECTED, LABEL_GROUP,
-    LABEL_MEMBER_HOST, LABEL_PARTITION, LABEL_TOPIC, METRIC_COMPACTION_DETECTED,
-    METRIC_DATA_LOSS_PARTITIONS, METRIC_GROUP_LAG, METRIC_GROUP_LAG_SECONDS, METRIC_GROUP_MAX_LAG,
-    METRIC_GROUP_MAX_LAG_SECONDS, METRIC_GROUP_OFFSET, METRIC_GROUP_STATE, METRIC_GROUP_SUM_LAG,
-    METRIC_GROUP_TOPIC_SUM_LAG, METRIC_LAG_RETENTION_RATIO, METRIC_LAST_UPDATE_TIMESTAMP,
-    METRIC_MESSAGES_LOST, METRIC_PARTITION_EARLIEST_OFFSET, METRIC_PARTITION_LATEST_OFFSET,
-    METRIC_POLL_TIME_MS, METRIC_RETENTION_MARGIN, METRIC_SCRAPE_DURATION_SECONDS, METRIC_UP,
+    HELP_PARTITION_LATEST_OFFSET, HELP_PHASE_DURATION_SECONDS, HELP_POLL_TIME_MS,
+    HELP_RETENTION_MARGIN, HELP_SCRAPE_DURATION_SECONDS, HELP_UP, LABEL_CLIENT_ID,
+    LABEL_CLUSTER_NAME, LABEL_COMPACTION_DETECTED, LABEL_CONSUMER_ID, LABEL_DATA_LOSS_DETECTED,
+    LABEL_GROUP, LABEL_MEMBER_HOST, LABEL_PARTITION, LABEL_PHASE, LABEL_TOPIC,
+    METRIC_COMPACTION_DETECTED, METRIC_DATA_LOSS_PARTITIONS, METRIC_GROUP_LAG,
+    METRIC_GROUP_LAG_SECONDS, METRIC_GROUP_MAX_LAG, METRIC_GROUP_MAX_LAG_SECONDS,
+    METRIC_GROUP_OFFSET, METRIC_GROUP_STATE, METRIC_GROUP_SUM_LAG, METRIC_GROUP_TOPIC_SUM_LAG,
+    METRIC_LAG_RETENTION_RATIO, METRIC_LAST_UPDATE_TIMESTAMP, METRIC_MESSAGES_LOST,
+    METRIC_PARTITION_EARLIEST_OFFSET, METRIC_PARTITION_LATEST_OFFSET,
+    METRIC_PHASE_DURATION_SECONDS, METRIC_POLL_TIME_MS, METRIC_RETENTION_MARGIN,
+    METRIC_SCRAPE_DURATION_SECONDS, METRIC_UP,
 };
 use crate::metrics::types::{Labels, MetricPoint, OtelDataPoint, OtelMetric};
 use dashmap::DashMap;
@@ -262,10 +264,24 @@ impl MetricsRegistry {
         // Data loss partitions metric
         points.push(MetricPoint::gauge(
             METRIC_DATA_LOSS_PARTITIONS,
-            poll_labels,
+            poll_labels.clone(),
             lag_metrics.data_loss_partition_count as f64,
             HELP_DATA_LOSS_PARTITIONS,
         ));
+
+        // Per-phase cycle timings, one series per phase. Reported in seconds
+        // to match the other exporter-level duration metrics, though the
+        // source values are milliseconds.
+        for (phase, ms) in &lag_metrics.phase_timings {
+            let mut phase_labels = poll_labels.clone();
+            phase_labels.insert(LABEL_PHASE.to_string(), (*phase).to_string());
+            points.push(MetricPoint::gauge(
+                METRIC_PHASE_DURATION_SECONDS,
+                phase_labels,
+                *ms as f64 / 1000.0,
+                HELP_PHASE_DURATION_SECONDS,
+            ));
+        }
 
         // Store metrics and update timestamps
         let now = Instant::now();
@@ -580,6 +596,7 @@ mod tests {
             poll_time_ms: 50,
             compaction_detected_count: 0,
             data_loss_partition_count: 0,
+            phase_timings: Vec::new(),
         }
     }
 

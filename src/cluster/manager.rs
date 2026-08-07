@@ -293,6 +293,10 @@ impl ClusterManager {
 
         // Compute per-partition time lags via whichever sampler mode is
         // configured (rate = no I/O, message = bounded concurrent FFI).
+        // Timed separately from the offset phases above: this is the only
+        // phase whose cost depends on how the fetch path is shaped, so it
+        // has to be attributable on its own.
+        let sampling_start = Instant::now();
         let timestamps = if let Some(ref sampler) = self.timestamp_sampler {
             sampler
                 .compute_time_lags(
@@ -305,9 +309,10 @@ impl ClusterManager {
         } else {
             HashMap::new()
         };
+        let timestamp_sampling_ms = sampling_start.elapsed().as_millis() as u64;
 
         let poll_time_ms = start.elapsed().as_millis() as u64;
-        let lag_metrics = LagCalculator::calculate(
+        let mut lag_metrics = LagCalculator::calculate(
             &snapshot,
             &timestamps,
             now_ms,
@@ -315,6 +320,19 @@ impl ClusterManager {
             &snapshot.compacted_topics,
             self.timestamp_sampler.is_some(),
         );
+
+        // Assembled here rather than inside `calculate` because the sampling
+        // phase is measured outside it, and because widening that signature
+        // any further is not worth it for reporting-only data.
+        lag_metrics.phase_timings = snapshot
+            .timings
+            .as_pairs()
+            .into_iter()
+            .chain(std::iter::once((
+                "timestamp_sampling",
+                timestamp_sampling_ms,
+            )))
+            .collect();
 
         // Update registry with granularity and custom labels
         self.registry.update_with_options(

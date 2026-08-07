@@ -15,6 +15,10 @@ pub struct LagMetrics {
     pub compaction_detected_count: u64,
     /// Number of partitions where data loss occurred (committed offset < low watermark)
     pub data_loss_partition_count: u64,
+    /// Wall-clock cost of each cycle phase, as `(phase label, milliseconds)`.
+    /// Populated by the caller after `calculate` returns, because the
+    /// timestamp-sampling phase is measured outside this function.
+    pub phase_timings: Vec<(&'static str, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +268,7 @@ impl LagCalculator {
             poll_time_ms,
             compaction_detected_count,
             data_loss_partition_count,
+            phase_timings: Vec::new(),
         }
     }
 }
@@ -314,7 +319,7 @@ impl LagMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collector::offset_collector::MemberSnapshot;
+    use crate::collector::offset_collector::{MemberSnapshot, PhaseTimings};
 
     fn make_snapshot() -> OffsetsSnapshot {
         let mut watermarks = HashMap::new();
@@ -328,6 +333,7 @@ mod tests {
         offsets.insert(TopicPartition::new("topic2", 0), 50);
 
         OffsetsSnapshot {
+            timings: PhaseTimings::default(),
             cluster_name: "test-cluster".to_string(),
             groups: vec![GroupSnapshot {
                 group_id: "test-group".to_string(),
@@ -448,6 +454,7 @@ mod tests {
         offsets.insert(TopicPartition::new("topic1", 0), 110);
 
         let snapshot = OffsetsSnapshot {
+            timings: PhaseTimings::default(),
             cluster_name: "test".to_string(),
             groups: vec![GroupSnapshot {
                 group_id: "test-group".to_string(),

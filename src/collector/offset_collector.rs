@@ -194,16 +194,32 @@ pub struct OffsetCollector {
 }
 
 /// Per-phase wall-clock timings collected during one `collect_parallel`
-/// run. Emitted as a single structured debug log at the end of the cycle
-/// so operators can see where time goes without enabling trace logging.
-#[derive(Default)]
-struct PhaseTimings {
-    list_groups_ms: u64,
-    describe_groups_ms: u64,
-    metadata_ms: u64,
-    watermarks_ms: u64,
-    group_offsets_ms: u64,
-    compacted_ms: u64,
+/// run. Emitted as a structured debug log at the end of the cycle and
+/// carried on the snapshot so they can also be exported as metrics.
+#[derive(Debug, Clone, Default)]
+pub struct PhaseTimings {
+    pub list_groups_ms: u64,
+    pub describe_groups_ms: u64,
+    pub metadata_ms: u64,
+    pub watermarks_ms: u64,
+    pub group_offsets_ms: u64,
+    pub compacted_ms: u64,
+}
+
+impl PhaseTimings {
+    /// Phase name and duration pairs, for label-per-phase metric emission.
+    /// Names are the `phase` label values and must stay stable: dashboards
+    /// and alerts select on them.
+    pub fn as_pairs(&self) -> [(&'static str, u64); 6] {
+        [
+            ("list_groups", self.list_groups_ms),
+            ("describe_groups", self.describe_groups_ms),
+            ("metadata", self.metadata_ms),
+            ("watermarks", self.watermarks_ms),
+            ("group_offsets", self.group_offsets_ms),
+            ("compacted", self.compacted_ms),
+        ]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +234,8 @@ pub struct OffsetsSnapshot {
     pub compacted_topics: HashSet<String>,
     #[allow(dead_code)]
     pub timestamp_ms: i64,
+    /// Wall-clock cost of each collection phase that produced this snapshot.
+    pub timings: PhaseTimings,
 }
 
 #[derive(Debug, Clone)]
@@ -458,6 +476,7 @@ impl OffsetCollector {
             watermarks,
             compacted_topics,
             timestamp_ms: chrono_timestamp_ms(),
+            timings,
         })
     }
 
@@ -612,6 +631,7 @@ mod tests {
     #[test]
     fn test_offsets_snapshot_filtered_groups() {
         let snapshot = OffsetsSnapshot {
+            timings: PhaseTimings::default(),
             cluster_name: "test".to_string(),
             groups: vec![
                 GroupSnapshot {

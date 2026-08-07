@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn rate_mode_synthesizes_timestamp_from_lag_estimate() {
-        use crate::collector::offset_collector::{GroupSnapshot, MemberSnapshot};
+        use crate::collector::offset_collector::{GroupSnapshot, MemberSnapshot, PhaseTimings};
         use std::collections::HashSet;
 
         let sampler =
@@ -370,6 +370,7 @@ mod tests {
         let mut watermarks = HashMap::new();
         watermarks.insert(tp_key.clone(), (0i64, 100i64));
         let snap1 = OffsetsSnapshot {
+            timings: PhaseTimings::default(),
             cluster_name: "c".into(),
             groups: vec![],
             watermarks: watermarks.clone(),
@@ -389,6 +390,7 @@ mod tests {
         let mut offsets = HashMap::new();
         offsets.insert(tp_key.clone(), 500i64);
         let snap2 = OffsetsSnapshot {
+            timings: PhaseTimings::default(),
             cluster_name: "c".into(),
             groups: vec![GroupSnapshot {
                 group_id: "g".into(),

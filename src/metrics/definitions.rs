@@ -19,6 +19,7 @@ pub const METRIC_UP: &str = "kafka_lag_exporter_up";
 pub const METRIC_LAST_UPDATE_TIMESTAMP: &str = "kafka_lag_exporter_last_update_timestamp_seconds";
 pub const METRIC_COMPACTION_DETECTED: &str = "kafka_lag_exporter_compaction_detected_total";
 pub const METRIC_DATA_LOSS_PARTITIONS: &str = "kafka_lag_exporter_data_loss_partitions_total";
+pub const METRIC_PHASE_DURATION_SECONDS: &str = "kafka_lag_exporter_phase_duration_seconds";
 
 // Data loss metrics (per partition)
 pub const METRIC_MESSAGES_LOST: &str = "kafka_consumergroup_group_messages_lost";
@@ -34,6 +35,7 @@ pub const LABEL_CONSUMER_ID: &str = "consumer_id";
 pub const LABEL_CLIENT_ID: &str = "client_id";
 pub const LABEL_COMPACTION_DETECTED: &str = "compaction_detected";
 pub const LABEL_DATA_LOSS_DETECTED: &str = "data_loss_detected";
+pub const LABEL_PHASE: &str = "phase";
 
 pub const HELP_PARTITION_LATEST_OFFSET: &str = "Latest (high watermark) offset for a partition";
 pub const HELP_PARTITION_EARLIEST_OFFSET: &str = "Earliest (low watermark) offset for a partition";
@@ -56,6 +58,8 @@ pub const HELP_COMPACTION_DETECTED: &str =
     "Number of partitions where log compaction was detected (time lag may be understated)";
 pub const HELP_DATA_LOSS_PARTITIONS: &str =
     "Number of partitions where data loss occurred (committed offset < low watermark)";
+pub const HELP_PHASE_DURATION_SECONDS: &str =
+    "Wall-clock duration of one collection-cycle phase in seconds, labelled by phase";
 pub const HELP_MESSAGES_LOST: &str =
     "Number of messages deleted by retention before consumer processed them";
 pub const HELP_RETENTION_MARGIN: &str =
