@@ -3,6 +3,7 @@ use crate::error::{KlagError, Result};
 use crate::kafka::client::TopicPartition;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::error::KafkaError;
 use rdkafka::message::Message;
 use rdkafka::Offset;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,7 +82,12 @@ impl TimestampConsumer {
             // Memory tuning: minimize internal buffers and background metadata refresh
             .set("queued.min.messages", "100")
             .set("queued.max.messages.kbytes", "1024")
-            .set("topic.metadata.refresh.interval.ms", "-1");
+            .set("topic.metadata.refresh.interval.ms", "-1")
+            // Report reaching the end of a partition as an event. Without this a
+            // partition holding no message at the requested offset is silent, and
+            // the poll below can only conclude "nothing here" by waiting out
+            // `fetch_timeout`; with it the answer arrives immediately.
+            .set("enable.partition.eof", "true");
 
         for (key, value) in &self.config.consumer_properties {
             client_config.set(key, value);
@@ -178,6 +184,19 @@ impl TimestampConsumer {
                     );
 
                     Ok(timestamp.map(|ts| TimestampFetchResult { timestamp_ms: ts }))
+                }
+                // End of partition is not a failure: it is the definitive answer
+                // that no message exists at the requested offset. librdkafka
+                // delivers it as an error, so it has to be matched before the
+                // general arm or it would be logged and propagated as one.
+                Err(KafkaError::PartitionEOF(_)) => {
+                    debug!(
+                        topic = %tp.topic,
+                        partition = tp.partition,
+                        offset = offset,
+                        "Reached end of partition; no message at offset"
+                    );
+                    Ok(None)
                 }
                 Err(e) => {
                     warn!(
