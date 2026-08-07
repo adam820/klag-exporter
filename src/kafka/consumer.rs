@@ -7,7 +7,7 @@ use rdkafka::error::KafkaError;
 use rdkafka::message::Message;
 use rdkafka::Offset;
 use rdkafka::TopicPartitionList;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -247,10 +247,16 @@ impl TimestampConsumer {
     /// partition have to go in separate batches.
     ///
     /// Returns one entry per request, in the order given. A partition that
-    /// yields no message within `fetch_timeout` reports `None`, the same
-    /// outcome a single-partition fetch gives on timeout. Failing to acquire a
-    /// consumer or to assign fails the whole batch, since neither is
-    /// attributable to one partition.
+    /// yields no message reports `None`, the same outcome a single-partition
+    /// fetch gives on timeout.
+    ///
+    /// The batch runs until every partition has answered or `fetch_timeout`
+    /// expires, so one unresponsive partition holds the whole batch until the
+    /// deadline. A poll error also ends the batch, leaving every partition that
+    /// had not yet answered reporting `None`.
+    ///
+    /// Failing to acquire a consumer or to assign fails the whole batch, since
+    /// neither is attributable to one partition.
     pub fn fetch_timestamps_batch(
         &self,
         requests: &[(TopicPartition, i64)],
@@ -274,13 +280,6 @@ impl TimestampConsumer {
         consumer.assign(&tpl).map_err(KlagError::Kafka)?;
 
         let mut found: HashMap<TopicPartition, i64> = HashMap::new();
-        // Partition indices seen at end-of-log. rust-rdkafka drops the topic
-        // when it builds KafkaError::PartitionEOF, so this can only be matched
-        // by index; across a multi-topic batch two partitions can share one.
-        // It is therefore an early-exit hint only — the deadline below is what
-        // actually bounds the batch, and a mismatch costs an early `Ok(None)`,
-        // which is the same answer a timeout would have given.
-        let mut eof_partitions: HashSet<i32> = HashSet::new();
         let deadline = Instant::now() + self.fetch_timeout;
 
         while found.len() < requests.len() {
@@ -300,14 +299,14 @@ impl TimestampConsumer {
                         found.entry(tp).or_insert(i64::MIN);
                     }
                 }
-                Some(Err(KafkaError::PartitionEOF(p))) => {
-                    eof_partitions.insert(p);
-                    if requests.iter().all(|(tp, _)| {
-                        found.contains_key(tp) || eof_partitions.contains(&tp.partition)
-                    }) {
-                        break;
-                    }
-                }
+                // End of partition means that partition has nothing to give.
+                // It cannot be used to decide the batch is finished:
+                // rust-rdkafka discards the topic when it builds
+                // KafkaError::PartitionEOF, so the event carries only an index,
+                // and across a multi-topic batch two partitions share one. The
+                // deadline is what ends the batch. Matched ahead of the general
+                // arm because reaching the end of a log is not a failure.
+                Some(Err(KafkaError::PartitionEOF(_))) => {}
                 Some(Err(e)) => {
                     warn!(
                         cluster = %self.cluster_name,
