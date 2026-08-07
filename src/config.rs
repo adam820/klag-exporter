@@ -527,6 +527,12 @@ impl Config {
                     .to_string(),
             ));
         }
+        if ts.enabled && ts.mode == TimestampSamplingMode::Message && ts.partitions_per_batch == 0 {
+            return Err(KlagError::Config(
+                "timestamp_sampling.partitions_per_batch must be >= 1 when mode = 'message'"
+                    .to_string(),
+            ));
+        }
         if ts.enabled && ts.mode == TimestampSamplingMode::Message {
             // librdkafka's poll timeout is an i32 count of milliseconds. A value
             // that rounds down to 0ms makes poll non-blocking, so it returns
@@ -1048,6 +1054,68 @@ bootstrap_servers = "localhost:9092"
             "unexpected error: {msg}"
         );
         assert!(msg.contains("= 19"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn test_partitions_per_batch_defaults_to_one() {
+        // The default has to keep the pre-batching behaviour: one partition
+        // per assignment.
+        let config_content = r#"
+[exporter]
+
+[exporter.timestamp_sampling]
+mode = "message"
+
+[[clusters]]
+name = "test"
+bootstrap_servers = "localhost:9092"
+"#;
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(config_content.as_bytes()).unwrap();
+        let cfg = Config::load(Some(file.path().to_str().unwrap())).unwrap();
+        assert_eq!(cfg.exporter.timestamp_sampling.partitions_per_batch, 1);
+    }
+
+    #[test]
+    fn test_partitions_per_batch_parses() {
+        let config_content = r#"
+[exporter]
+
+[exporter.timestamp_sampling]
+mode = "message"
+partitions_per_batch = 25
+
+[[clusters]]
+name = "test"
+bootstrap_servers = "localhost:9092"
+"#;
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(config_content.as_bytes()).unwrap();
+        let cfg = Config::load(Some(file.path().to_str().unwrap())).unwrap();
+        assert_eq!(cfg.exporter.timestamp_sampling.partitions_per_batch, 25);
+    }
+
+    #[test]
+    fn test_message_mode_rejects_zero_partitions_per_batch() {
+        let config_content = r#"
+[exporter]
+
+[exporter.timestamp_sampling]
+mode = "message"
+partitions_per_batch = 0
+
+[[clusters]]
+name = "test"
+bootstrap_servers = "localhost:9092"
+"#;
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(config_content.as_bytes()).unwrap();
+        let err = Config::load(Some(file.path().to_str().unwrap())).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("partitions_per_batch must be >= 1"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

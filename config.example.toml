@@ -46,6 +46,15 @@ fetch_timeout = "5s"
 # collection cycle on large clusters. The partition still reports offset lag, a
 # time lag of 0, and data_loss_detected. Default false.
 skip_data_loss_partitions = false
+# How many distinct partitions to read per consumer assignment. At 1 (default)
+# each partition is fetched on its own. Above 1, partitions are assigned
+# together so librdkafka coalesces them into roughly one fetch request per
+# broker, cutting round trips. A batch waits for its slowest partition, bounded
+# by fetch_timeout, so a larger value trades round trips for a wider stall when
+# one partition has no message at its offset. A batch also occupies one pooled
+# consumer, so max_concurrent_fetches bounds concurrent batches and should
+# generally be LOWERED when batching, not raised.
+partitions_per_batch = 1
 
 # Rate-mode settings (ignored when mode = "message"):
 # rate_history_samples = 5       # watermark observations per partition
