@@ -244,7 +244,9 @@ impl TimestampConsumer {
     /// roughly one fetch request per broker, rather than one round trip per
     /// partition. Every request must name a distinct `TopicPartition`: an
     /// assignment holds one offset per partition, so two reads of the same
-    /// partition have to go in separate batches.
+    /// partition have to go in separate batches. Each partition is paused as
+    /// soon as it yields, so the batch costs one message per partition rather
+    /// than a read to the end of every log.
     ///
     /// Returns one entry per request, in the order given. A partition that
     /// yields no message reports `None`, the same outcome a single-partition
@@ -291,12 +293,31 @@ impl TimestampConsumer {
                 None => break,
                 Some(Ok(msg)) => {
                     let tp = TopicPartition::new(msg.topic(), msg.partition());
-                    if let Some(ts) = msg.timestamp().to_millis() {
-                        found.entry(tp).or_insert(ts);
-                    } else {
-                        // A message with no timestamp is as unusable as none at
-                        // all; record it so the batch does not wait on it.
-                        found.entry(tp).or_insert(i64::MIN);
+                    if found.contains_key(&tp) {
+                        continue;
+                    }
+                    // A message with no timestamp is as unusable as none at
+                    // all; record it so the batch does not wait on it.
+                    let ts = msg.timestamp().to_millis().unwrap_or(i64::MIN);
+                    found.insert(tp.clone(), ts);
+
+                    // Only the first message of each partition is wanted. Left
+                    // running, librdkafka reads the partition on to the end of
+                    // the log: it fills the shared queue with records that are
+                    // discarded, delaying the first message of partitions that
+                    // have not answered yet, and raises an end-of-partition
+                    // event once it gets there. Pausing stops the fetch and
+                    // drops what is already queued for this partition.
+                    let mut one = TopicPartitionList::new();
+                    one.add_partition(&tp.topic, tp.partition);
+                    if let Err(e) = consumer.pause(&one) {
+                        warn!(
+                            cluster = %self.cluster_name,
+                            topic = %tp.topic,
+                            partition = tp.partition,
+                            error = %e,
+                            "Failed to pause partition after reading its timestamp"
+                        );
                     }
                 }
                 // End of partition means that partition has nothing to give.
@@ -316,6 +337,17 @@ impl TimestampConsumer {
                     break;
                 }
             }
+        }
+
+        // Lift the pauses before the consumer returns to the pool. Pause state
+        // is held per partition, and a later borrow may assign the same
+        // partition again.
+        if let Err(e) = consumer.resume(&tpl) {
+            warn!(
+                cluster = %self.cluster_name,
+                error = %e,
+                "Failed to resume partitions after batched timestamp fetch"
+            );
         }
 
         Ok(requests
