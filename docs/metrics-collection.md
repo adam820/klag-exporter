@@ -22,7 +22,8 @@ Klag Exporter collects metrics from Kafka clusters using the Kafka protocol dire
 
 ### 2. Partition Watermarks
 
-**Source:** Kafka Consumer API (`fetch_watermarks`)
+**Source:** Kafka Admin API (`ListOffsets`, batched — two calls per cycle,
+EARLIEST and LATEST, regardless of partition count)
 
 **What's collected:**
 - Low watermark (earliest available offset) per partition
@@ -226,6 +227,18 @@ datacenter = "us-east-1"
 | `kafka_lag_exporter_last_update_timestamp_seconds` | Unix timestamp of last successful poll | cluster_name |
 | `kafka_lag_exporter_scrape_duration_seconds` | Duration of last poll cycle | cluster_name |
 | `kafka_consumergroup_poll_time_ms` | Time to poll all offsets | cluster_name |
+| `kafka_lag_exporter_phase_duration_seconds` | Duration of one phase of the collection cycle | cluster_name, phase |
+| `kafka_lag_exporter_timestamp_fetches` | Partition reads issued to Kafka by the timestamp sampler last cycle, excluding cache hits | cluster_name |
+| `kafka_lag_exporter_timestamp_batches` | Consumer assignments issued by the timestamp sampler last cycle | cluster_name |
+
+`phase_duration_seconds` splits the cycle into the stages shown in the
+Collection Flow above, so broker round trips can be told apart from the
+sampler. `phase` takes one of `list_groups`, `describe_groups`, `metadata`,
+`watermarks`, `group_offsets`, `compacted`, `timestamp_sampling`.
+
+`timestamp_fetches / timestamp_batches` is the coalescing ratio: it is 1 when
+`partitions_per_batch` is 1, and rises toward `partitions_per_batch` as reads
+are grouped into shared assignments.
 
 ## Timestamp Collection Details
 
@@ -243,6 +256,14 @@ Time lag (`lag_seconds`) gives the actual delay.
 2. **Fetch one message**: Read the message to get its timestamp
 3. **Calculate time lag**: `time_lag = now - message_timestamp`
 4. **Cache the result**: Avoid fetching same offset repeatedly
+
+With `partitions_per_batch` above 1, steps 1 and 2 cover several partitions at
+once: they are assigned to a single consumer so librdkafka coalesces them into
+roughly one fetch request per broker, and each partition is paused as soon as it
+yields its message so the batch reads one message per partition rather than
+draining every log. Reads naming the same partition and offset are collapsed
+first, so partitions watched by several consumer groups are read once and the
+result is shared.
 
 ### Timestamp Caching
 

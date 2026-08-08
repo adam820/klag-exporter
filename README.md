@@ -264,9 +264,11 @@ skip_data_loss_partitions = false
 # How many distinct partitions to read per consumer assignment. At 1 (default)
 # each partition is fetched on its own. Above 1, partitions are assigned
 # together so librdkafka coalesces them into roughly one fetch request per
-# broker, cutting round trips. A batch waits for its slowest partition, bounded
-# by fetch_timeout, so a larger value trades round trips for a wider stall when
-# one partition has no message at its offset. A batch also occupies one pooled
+# broker, cutting round trips. A batch ends once every partition has answered
+# or fetch_timeout expires, and returns every partition that answered either
+# way, so a partition with no message at its offset costs latency rather than
+# coverage. That deadline is charged once per batch regardless of its size,
+# so fetch_timeout is what bounds the cost. A batch also occupies one pooled
 # consumer, so max_concurrent_fetches bounds concurrent batches and should
 # generally be LOWERED when batching, not raised.
 partitions_per_batch = 1
@@ -350,6 +352,9 @@ Use `${VAR_NAME}` syntax in config values. The exporter will substitute with env
 | `kafka_lag_exporter_up`                         | —            | 1 if healthy, 0 otherwise                                              |
 | `kafka_lag_exporter_compaction_detected_total`  | cluster_name | Partitions where log compaction was detected                           |
 | `kafka_lag_exporter_data_loss_partitions_total` | cluster_name | Partitions where data loss occurred (committed offset < low watermark) |
+| `kafka_lag_exporter_phase_duration_seconds`     | cluster_name, phase | Duration of one collection-cycle phase. `phase` is one of `list_groups`, `describe_groups`, `metadata`, `watermarks`, `group_offsets`, `compacted`, `timestamp_sampling` |
+| `kafka_lag_exporter_timestamp_fetches`          | cluster_name | Partition reads issued to Kafka by the timestamp sampler last cycle, excluding cache hits |
+| `kafka_lag_exporter_timestamp_batches`          | cluster_name | Consumer assignments issued by the timestamp sampler last cycle; `fetches / batches` is the coalescing ratio |
 
 ## HTTP Endpoints
 

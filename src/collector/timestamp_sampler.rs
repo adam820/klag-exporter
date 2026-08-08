@@ -227,8 +227,11 @@ impl TimestampSampler {
     /// with `lag > 0`. Returns a map shaped for direct consumption by
     /// `LagCalculator::calculate`.
     ///
-    /// - Message mode: spawn up to `max_concurrent_fetches` blocking FFI
-    ///   tasks via the consumer pool. Unchanged behavior from Tier 2.
+    /// - Message mode: read up to `max_concurrent_fetches` partitions at a
+    ///   time through the consumer pool. With `partitions_per_batch > 1` each
+    ///   read covers a whole assignment rather than one partition, and
+    ///   `max_concurrent_fetches` bounds concurrent batches instead of
+    ///   concurrent partitions.
     /// - Rate mode: record this cycle's watermarks into the history ring
     ///   buffer, then synthesize `timestamp_ms = now_ms - estimate_secs *
     ///   1000` for each laggy partition where a reliable rate is available.

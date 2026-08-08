@@ -150,9 +150,11 @@ config:
     # (default) each partition is fetched on its own. Above 1, partitions are
     # assigned together so librdkafka coalesces them into roughly one fetch
     # request per broker, cutting round trips.
-    # A batch waits for its slowest partition, bounded by fetch_timeout, so a
-    # larger value trades round trips for a wider stall when one partition has
-    # no message. A batch also occupies one pooled consumer, so
+    # A batch ends once every partition has answered or fetch_timeout expires,
+    # and returns every partition that answered either way, so a partition with
+    # no message costs latency rather than coverage. That deadline is charged
+    # once per batch regardless of its size, so fetch_timeout is what bounds
+    # the cost. A batch also occupies one pooled consumer, so
     # max_concurrent_fetches now bounds concurrent batches and should generally
     # be LOWERED when batching, not raised.
     # partitions_per_batch: 25
