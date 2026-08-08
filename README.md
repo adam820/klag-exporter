@@ -353,7 +353,7 @@ Use `${VAR_NAME}` syntax in config values. The exporter will substitute with env
 | `kafka_lag_exporter_compaction_detected_total`  | cluster_name | Partitions where log compaction was detected                           |
 | `kafka_lag_exporter_data_loss_partitions_total` | cluster_name | Partitions where data loss occurred (committed offset < low watermark) |
 | `kafka_lag_exporter_phase_duration_seconds`     | cluster_name, phase | Duration of one collection-cycle phase. `phase` is one of `list_groups`, `describe_groups`, `metadata`, `watermarks`, `group_offsets`, `compacted`, `timestamp_sampling` |
-| `kafka_lag_exporter_timestamp_fetches`          | cluster_name | Partition reads issued to Kafka by the timestamp sampler last cycle, excluding cache hits |
+| `kafka_lag_exporter_timestamp_fetches`          | cluster_name | Partition reads the timestamp sampler issued last cycle, excluding cache hits |
 | `kafka_lag_exporter_timestamp_batches`          | cluster_name | Consumer assignments issued by the timestamp sampler last cycle; `fetches / batches` is the coalescing ratio |
 
 ## HTTP Endpoints
@@ -665,7 +665,7 @@ Each entry in the timestamp consumer pool (`max_concurrent_fetches`) is a full l
 max_concurrent_fetches = 5   # Default: 5. Each is a full Kafka client.
 ```
 
-Each fetch polls for a message at the committed offset for up to `fetch_timeout` (default 5s) before giving up. On idle or largely idle clusters many committed offsets sit at the partition's high watermark with no message to read, so every one of those fetches blocks for the full timeout; on large clusters that serializes behind `max_concurrent_fetches` and can push a collection cycle past the poll interval. Lower it to bound the worst-case per-fetch wait:
+Only lagging partitions are fetched, so a committed offset sitting at the high watermark costs nothing. A fetch that finds no message at its offset — because the partition drained, or the message was compacted away — ends immediately on an end-of-partition event rather than waiting; `fetch_timeout` bounds a partition that is genuinely unresponsive. With `partitions_per_batch` above 1 that deadline applies to the whole batch rather than a single partition, because an end-of-partition event identifies only a partition index and cannot say which read it finished:
 
 ```toml
 [exporter.timestamp_sampling]

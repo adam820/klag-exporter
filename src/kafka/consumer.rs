@@ -123,6 +123,18 @@ impl TimestampConsumer {
 
     /// Return a consumer to the pool. If the pool is full, the consumer is dropped.
     fn release(&self, consumer: BaseConsumer) {
+        // Lift any pauses first. Assigning does not clear them: librdkafka
+        // resets only RD_KAFKA_TOPPAR_F_LIB_PAUSE when an assignment changes,
+        // while pausing from the application sets RD_KAFKA_TOPPAR_F_APP_PAUSE.
+        // A consumer returned to the pool still paused would never yield a
+        // message on its next borrow.
+        if let Some(assignment) = consumer.assignment().ok().filter(|a| a.count() > 0) {
+            if let Err(e) = consumer.resume(&assignment) {
+                warn!(error = %e, "Failed to resume partitions before returning consumer to pool");
+                return;
+            }
+        }
+
         // Unassign before returning to pool to clear any partition state
         let empty = rdkafka::TopicPartitionList::new();
         if let Err(e) = consumer.assign(&empty) {
@@ -284,6 +296,19 @@ impl TimestampConsumer {
         let mut found: HashMap<TopicPartition, i64> = HashMap::new();
         let deadline = Instant::now() + self.fetch_timeout;
 
+        // `found` is keyed by partition, so a repeated partition would leave the
+        // loop below unable to reach `requests.len()` and the batch would run to
+        // its deadline every time. Callers split such reads across batches.
+        debug_assert_eq!(
+            requests
+                .iter()
+                .map(|(tp, _)| tp)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            requests.len(),
+            "a batch must name each partition once"
+        );
+
         while found.len() < requests.len() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -300,6 +325,14 @@ impl TimestampConsumer {
                     // all; record it so the batch does not wait on it.
                     let ts = msg.timestamp().to_millis().unwrap_or(i64::MIN);
                     found.insert(tp.clone(), ts);
+
+                    debug!(
+                        topic = %tp.topic,
+                        partition = tp.partition,
+                        actual_offset = msg.offset(),
+                        timestamp = ?ts,
+                        "Read message timestamp in batch"
+                    );
 
                     // Only the first message of each partition is wanted. Left
                     // running, librdkafka reads the partition on to the end of
@@ -339,16 +372,8 @@ impl TimestampConsumer {
             }
         }
 
-        // Lift the pauses before the consumer returns to the pool. Pause state
-        // is held per partition, and a later borrow may assign the same
-        // partition again.
-        if let Err(e) = consumer.resume(&tpl) {
-            warn!(
-                cluster = %self.cluster_name,
-                error = %e,
-                "Failed to resume partitions after batched timestamp fetch"
-            );
-        }
+        // Pauses are lifted by `release()` when the guard drops, so they are
+        // cleared even if this function unwinds partway through the batch.
 
         Ok(requests
             .iter()

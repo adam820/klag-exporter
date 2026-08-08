@@ -46,6 +46,15 @@ struct MessageSamplerInner {
     cache_ttl: Duration,
 }
 
+/// Whether a cached entry may answer a read of `offset`.
+///
+/// Both conditions are required. The offset check is what stops a consumer that
+/// has moved on from being served the previous offset's timestamp, which would
+/// hold its reported time lag at a stale value.
+fn cache_entry_serves(cached: &CachedTimestamp, offset: i64, ttl: Duration) -> bool {
+    cached.cached_at.elapsed() < ttl && cached.offset == offset
+}
+
 pub struct MessageSampler {
     inner: Arc<MessageSamplerInner>,
 }
@@ -81,9 +90,8 @@ impl MessageSampler {
     ) -> Result<(Option<i64>, bool)> {
         let key = (group_id.to_string(), tp.clone());
 
-        // Cache hit if TTL not exceeded AND offset unchanged (consumer didn't move).
         if let Some(cached) = self.inner.cache.get(&key) {
-            if cached.cached_at.elapsed() < self.inner.cache_ttl && cached.offset == offset {
+            if cache_entry_serves(&cached, offset, self.inner.cache_ttl) {
                 return Ok((Some(cached.timestamp_ms), false));
             }
         }
@@ -109,8 +117,7 @@ impl MessageSampler {
     fn cached_timestamp(&self, group_id: &str, tp: &TopicPartition, offset: i64) -> Option<i64> {
         let key = (group_id.to_string(), tp.clone());
         self.inner.cache.get(&key).and_then(|cached| {
-            (cached.cached_at.elapsed() < self.inner.cache_ttl && cached.offset == offset)
-                .then_some(cached.timestamp_ms)
+            cache_entry_serves(&cached, offset, self.inner.cache_ttl).then_some(cached.timestamp_ms)
         })
     }
 
@@ -406,6 +413,28 @@ fn split_into_generations(requests: Vec<FetchRequest>) -> Vec<Vec<FetchRequest>>
     generations
 }
 
+/// Turn deduplicated reads into the assignments the consumer layer will issue.
+///
+/// Splitting into rounds has to happen before chunking, not after: chunking a
+/// flat list can place two reads of one partition in the same assignment, which
+/// carries one offset per partition. Such a batch can never see a message for
+/// every read it holds, so it runs to its deadline and attributes the one
+/// message it does get to every group that asked. Performs no I/O.
+fn plan_batches(
+    requests: Vec<FetchRequest>,
+    partitions_per_batch: usize,
+) -> Vec<Vec<FetchRequest>> {
+    split_into_generations(requests)
+        .into_iter()
+        .flat_map(|generation| {
+            generation
+                .chunks(partitions_per_batch.max(1))
+                .map(<[FetchRequest]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Read timestamps a batch of partitions at a time.
 ///
 /// Reads are collapsed by partition and offset, then split into rounds that
@@ -445,16 +474,7 @@ async fn compute_time_lags_batched(
         }
     }
 
-    let generations = split_into_generations(misses);
-    let batches: Vec<Vec<FetchRequest>> = generations
-        .into_iter()
-        .flat_map(|generation| {
-            generation
-                .chunks(partitions_per_batch)
-                .map(<[FetchRequest]>::to_vec)
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let batches = plan_batches(misses, partitions_per_batch);
 
     let fetches = batches.iter().map(Vec::len).sum::<usize>() as u64;
     let batch_count = batches.len() as u64;
@@ -504,16 +524,19 @@ async fn compute_time_lags_batched(
                 continue;
             }
         };
-        let found: HashMap<TopicPartition, Option<i64>> = fetched.into_iter().collect();
-        for request in batch {
-            let Some(Some(ts)) = found.get(&request.tp) else {
+        // Results come back one per request, in request order, so they pair up
+        // positionally without hashing them by partition first.
+        debug_assert_eq!(batch.len(), fetched.len());
+        for (request, (tp, timestamp)) in batch.into_iter().zip(fetched) {
+            debug_assert_eq!(request.tp, tp);
+            let Some(ts) = timestamp else {
                 continue;
             };
             for group_id in request.groups {
-                sampler.store_timestamp(&group_id, &request.tp, request.offset, *ts);
+                sampler.store_timestamp(&group_id, &request.tp, request.offset, ts);
                 out.insert(
                     (group_id, request.tp.clone()),
-                    TimestampData { timestamp_ms: *ts },
+                    TimestampData { timestamp_ms: ts },
                 );
             }
         }
@@ -585,8 +608,10 @@ async fn compute_time_lags_message(
                 fetches += u64::from(did_fetch);
             }
             Ok(Ok(((group_id, tp), Err(e)))) => {
-                // A failed read still went to Kafka.
-                fetches += 1;
+                // Not counted: a read can fail before reaching a broker — taking
+                // a consumer from the pool, building the assignment, or the
+                // assignment itself — and counting those would report reads that
+                // never happened.
                 warn!(
                     group = %group_id,
                     topic = %tp.topic,
@@ -767,26 +792,34 @@ mod tests {
             .map(|(g, tp, o)| (g.clone(), tp.topic.to_string(), tp.partition, *o))
             .collect();
 
-        for batch_size in [1usize, 2, 3, 100] {
+        // Drives the same planner production uses, so a change to how batches
+        // are composed is caught here rather than only in a live cluster.
+        for batch_size in [2usize, 3, 100] {
             let mut seen: HashSet<(String, String, i32, i64)> = HashSet::new();
-            for generation in split_into_generations(dedup_fetch_requests(reads.clone())) {
-                for chunk in generation.chunks(batch_size) {
+            for batch in plan_batches(dedup_fetch_requests(reads.clone()), batch_size) {
+                assert!(
+                    batch.len() <= batch_size,
+                    "batch exceeded partitions_per_batch"
+                );
+                let mut partitions_in_batch: HashSet<TopicPartition> = HashSet::new();
+                for request in &batch {
                     assert!(
-                        chunk.len() <= batch_size,
-                        "chunk exceeded partitions_per_batch"
+                        partitions_in_batch.insert(request.tp.clone()),
+                        "batch holds {} twice at batch size {batch_size}; an assignment \
+                         carries one offset per partition, so this batch could never \
+                         complete",
+                        request.tp.topic
                     );
-                    for request in chunk {
-                        for group in &request.groups {
-                            assert!(
-                                seen.insert((
-                                    group.clone(),
-                                    request.tp.topic.to_string(),
-                                    request.tp.partition,
-                                    request.offset
-                                )),
-                                "read emitted twice at batch size {batch_size}"
-                            );
-                        }
+                    for group in &request.groups {
+                        assert!(
+                            seen.insert((
+                                group.clone(),
+                                request.tp.topic.to_string(),
+                                request.tp.partition,
+                                request.offset
+                            )),
+                            "read emitted twice at batch size {batch_size}"
+                        );
                     }
                 }
             }
@@ -797,15 +830,49 @@ mod tests {
         }
     }
 
+    /// Chunking a flat list instead of splitting first would put both reads of
+    /// `t/0` in one batch. That batch can never complete, and would attribute
+    /// one message to both groups.
     #[test]
-    fn cached_timestamp_ttl_expiry_check() {
-        let cached = CachedTimestamp {
-            timestamp_ms: 1000,
+    fn plan_batches_never_repeats_a_partition_within_a_batch() {
+        let reads = vec![read("g1", "t", 0, 100), read("g2", "t", 0, 900)];
+        let batches = plan_batches(dedup_fetch_requests(reads), 2);
+
+        assert_eq!(
+            batches.len(),
+            2,
+            "the two offsets must go in separate batches"
+        );
+        for batch in &batches {
+            assert_eq!(batch.len(), 1);
+        }
+    }
+
+    /// Both cache conditions have to hold: within TTL *and* at the same offset.
+    /// A consumer that moved on must not be served the old offset's timestamp,
+    /// which would freeze its reported time lag at a stale value.
+    #[test]
+    fn cache_entry_serves_only_when_fresh_and_at_the_same_offset() {
+        let ttl = Duration::from_secs(60);
+        let fresh = CachedTimestamp {
+            timestamp_ms: 5_000,
             offset: 100,
-            cached_at: Instant::now() - Duration::from_secs(120),
+            cached_at: Instant::now(),
         };
-        let cache_ttl = Duration::from_secs(60);
-        assert!(cached.cached_at.elapsed() >= cache_ttl);
+
+        assert!(cache_entry_serves(&fresh, 100, ttl));
+        // Consumer advanced past the cached offset.
+        assert!(!cache_entry_serves(&fresh, 400, ttl));
+        // And moved backwards, after a reset.
+        assert!(!cache_entry_serves(&fresh, 40, ttl));
+
+        let stale = CachedTimestamp {
+            cached_at: Instant::now() - Duration::from_secs(120),
+            ..fresh
+        };
+        assert!(!cache_entry_serves(&stale, 100, ttl));
+        // Expiry and offset mismatch together still refuse.
+        assert!(!cache_entry_serves(&stale, 400, ttl));
     }
 
     #[test]

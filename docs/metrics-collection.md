@@ -121,7 +121,7 @@ granularity = "partition"    # "topic" or "partition" (default: topic)
 [exporter.timestamp_sampling]
 enabled = true               # Enable time lag calculation (default: true)
 cache_ttl = "60s"            # How long to cache timestamps (default: 60s)
-max_concurrent_fetches = 10  # Parallel timestamp fetches (default: 10)
+max_concurrent_fetches = 5  # Concurrent timestamp reads (default: 5)
 
 [exporter.otel]
 enabled = false              # Enable OpenTelemetry export (default: false)
@@ -228,10 +228,10 @@ datacenter = "us-east-1"
 | `kafka_lag_exporter_scrape_duration_seconds` | Duration of last poll cycle | cluster_name |
 | `kafka_consumergroup_poll_time_ms` | Time to poll all offsets | cluster_name |
 | `kafka_lag_exporter_phase_duration_seconds` | Duration of one phase of the collection cycle | cluster_name, phase |
-| `kafka_lag_exporter_timestamp_fetches` | Partition reads issued to Kafka by the timestamp sampler last cycle, excluding cache hits | cluster_name |
+| `kafka_lag_exporter_timestamp_fetches` | Partition reads the timestamp sampler issued last cycle, excluding cache hits | cluster_name |
 | `kafka_lag_exporter_timestamp_batches` | Consumer assignments issued by the timestamp sampler last cycle | cluster_name |
 
-`phase_duration_seconds` splits the cycle into the stages shown in the
+`phase_duration_seconds` splits the cycle into finer stages than the
 Collection Flow above, so broker round trips can be told apart from the
 sampler. `phase` takes one of `list_groups`, `describe_groups`, `metadata`,
 `watermarks`, `group_offsets`, `compacted`, `timestamp_sampling`.
@@ -302,7 +302,7 @@ See [compaction-detection.md](compaction-detection.md) for more details.
 Each collection cycle makes these Kafka API calls:
 - 1 × ListGroups
 - N × committed_offsets (N = number of groups)
-- M × fetch_watermarks (M = unique partitions across all groups)
+- 2 × ListOffsets (EARLIEST + LATEST, batched over all monitored partitions)
 - P × FetchMessage (P = partitions with lag, if timestamp enabled)
 
 ### Reducing Load
