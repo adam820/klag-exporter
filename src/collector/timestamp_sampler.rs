@@ -69,18 +69,22 @@ impl MessageSampler {
         }
     }
 
+    /// Returns the timestamp and whether a read was issued to Kafka to get it,
+    /// so the caller can count physical reads rather than requests. A cache hit
+    /// reports `false`, which is what keeps `timestamp_fetches` comparable with
+    /// the batched path, where the cache is consulted before batches are formed.
     fn get_timestamp(
         &self,
         group_id: &str,
         tp: &TopicPartition,
         offset: i64,
-    ) -> Result<Option<i64>> {
+    ) -> Result<(Option<i64>, bool)> {
         let key = (group_id.to_string(), tp.clone());
 
         // Cache hit if TTL not exceeded AND offset unchanged (consumer didn't move).
         if let Some(cached) = self.inner.cache.get(&key) {
             if cached.cached_at.elapsed() < self.inner.cache_ttl && cached.offset == offset {
-                return Ok(Some(cached.timestamp_ms));
+                return Ok((Some(cached.timestamp_ms), false));
             }
         }
 
@@ -95,7 +99,7 @@ impl MessageSampler {
                 },
             );
         }
-        Ok(fetch_result.map(|r| r.timestamp_ms))
+        Ok((fetch_result.map(|r| r.timestamp_ms), true))
     }
 
     /// Cached timestamp for this group's read, if still valid.
@@ -564,18 +568,22 @@ async fn compute_time_lags_message(
         }));
     }
 
-    let fetches = handles.len() as u64;
     let results = join_all(handles).await;
     let mut out = HashMap::new();
+    let mut fetches: u64 = 0;
     for result in results {
         match result {
-            Ok(Ok(((group_id, tp), Ok(Some(ts))))) => {
+            Ok(Ok(((group_id, tp), Ok((Some(ts), did_fetch))))) => {
+                fetches += u64::from(did_fetch);
                 out.insert((group_id, tp), TimestampData { timestamp_ms: ts });
             }
-            Ok(Ok(((_group_id, _tp), Ok(None)))) => {
+            Ok(Ok(((_group_id, _tp), Ok((None, did_fetch))))) => {
                 // No message available at offset; skip.
+                fetches += u64::from(did_fetch);
             }
             Ok(Ok(((group_id, tp), Err(e)))) => {
+                // A failed read still went to Kafka.
+                fetches += 1;
                 warn!(
                     group = %group_id,
                     topic = %tp.topic,
